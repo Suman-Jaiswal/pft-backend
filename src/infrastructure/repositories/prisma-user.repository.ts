@@ -16,6 +16,14 @@ export class PrismaUserRepository implements IUserRepository {
     return this.prisma.user.findUnique({ where: { googleSub } })
   }
 
+  findById(id: string) {
+    return this.prisma.user.findUnique({ where: { id } })
+  }
+
+  updateProfile(userId: string, data: { name?: string | null; photoUrl?: string | null }) {
+    return this.prisma.user.update({ where: { id: userId }, data })
+  }
+
   updateGoogleSub(userId: string, googleSub: string) {
     return this.prisma.user.update({ where: { id: userId }, data: { googleSub } })
   }
@@ -24,6 +32,8 @@ export class PrismaUserRepository implements IUserRepository {
     normalizedEmail: string
     normalizedGoogleSub: string
     role: Role
+    name?: string
+    photoUrl?: string
   }) {
     return this.prisma.user.create({
       data: {
@@ -33,6 +43,8 @@ export class PrismaUserRepository implements IUserRepository {
         email: input.normalizedEmail,
         passwordHash: 'oauth-google',
         role: input.role,
+        name: input.name,
+        photoUrl: input.photoUrl,
       },
     })
   }

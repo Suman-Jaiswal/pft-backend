@@ -1,9 +1,10 @@
-import { Body, Controller, Get, Post, Query, Req, Res, UseGuards, UnauthorizedException } from '@nestjs/common'
+import { Body, Controller, Get, Patch, Post, Query, Req, Res, UseGuards, UnauthorizedException } from '@nestjs/common'
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger'
 import { AuthService } from '@/modules/auth/auth.service'
 import { GoogleCallbackQueryDto } from '@/modules/auth/dto/google-callback.query.dto'
 import { GoogleStartQueryDto } from '@/modules/auth/dto/google-start.query.dto'
 import { LoginDto } from '@/modules/auth/dto/login.dto'
+import { UpdateProfileDto } from '@/modules/auth/dto/update-profile.dto'
 import { ok } from '@/shared/presentation/api-response'
 import { appConfig } from '@/config/app.config'
 import { JwtAuthGuard } from '@/modules/auth/jwt-auth.guard'
@@ -69,7 +70,15 @@ export class AuthController {
   @Get('me')
   @ApiOperation({ summary: 'Current user profile [AUTH: JWT]' })
   async me(@Req() req: ReqUser) {
-    return ok(req.user)
+    return ok(await this.authService.getProfile(req.user))
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard)
+  @Patch('me')
+  @ApiOperation({ summary: 'Update current user profile [AUTH: JWT]' })
+  async updateMe(@Req() req: ReqUser, @Body() dto: UpdateProfileDto) {
+    return ok(await this.authService.updateProfile(req.user, dto))
   }
 
   @Post('refresh')

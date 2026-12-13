@@ -6,4 +6,6 @@ export interface UserEntity {
   email: string
   passwordHash: string
   role: Role
+  name?: string
+  photoURL?: string
 }

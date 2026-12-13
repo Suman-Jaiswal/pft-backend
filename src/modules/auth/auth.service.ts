@@ -83,17 +83,17 @@ export class AuthService {
     const existingBySub = await this.usersService.findByGoogleSub(normalizedGoogleSub)
     const existingByEmail = existingBySub ? null : await this.usersService.findByEmail(normalizedEmail)
 
-    const user = await this.usersService.findOrCreateGoogleUser(profile.email, profile.sub)
+    const user = await this.usersService.findOrCreateGoogleUser(profile.email, profile.sub, {
+      name: profile.name,
+      picture: profile.picture,
+    })
     this.logger.log(
       `[GOOGLE_CALLBACK_USER] email=${normalizedEmail} sub=${normalizedGoogleSub} result=${
         existingBySub ? 'found_by_sub' : existingByEmail ? 'linked_by_email' : 'created_new'
       } userId=${user.id} tenantId=${user.tenantId}`,
     )
-    const signed = await this.sign({
-      ...user,
-      name: profile.name,
-      photoURL: profile.picture,
-    })
+    // name/photoURL come from the persisted profile (user-edited name wins over Google's).
+    const signed = await this.sign(user)
     const refreshToken = await this.createRefreshSession(user.id)
     return { ...signed, email: user.email, refreshToken }
   }
@@ -127,8 +127,28 @@ export class AuthService {
       tenantId: user.tenantId,
       email: user.email,
       role: user.role,
+      name: user.name ?? undefined,
+      photoURL: user.photoUrl ?? undefined,
     })
     return { ...signed, refreshToken: nextRefreshToken }
+  }
+
+  /** Profile from the DB so edits show up immediately (the JWT payload can be stale). */
+  async getProfile(tokenUser: { sub: string; tenantId: string; email: string; role: string; name?: string; photoURL?: string }) {
+    const user = await this.usersService.findById(tokenUser.sub)
+    return {
+      ...tokenUser,
+      name: user?.name ?? tokenUser.name,
+      photoURL: user?.photoURL ?? tokenUser.photoURL,
+    }
+  }
+
+  async updateProfile(
+    tokenUser: { sub: string; tenantId: string; email: string; role: string; name?: string; photoURL?: string },
+    input: { name?: string },
+  ) {
+    const user = await this.usersService.updateProfile(tokenUser.sub, input)
+    return { ...tokenUser, name: user.name, photoURL: user.photoURL ?? tokenUser.photoURL }
   }
 
   async logout(refreshToken?: string): Promise<void> {
@@ -275,7 +295,7 @@ export class AuthService {
   }
 
   private async rotateRefreshSession(token: string): Promise<{
-    user: { id: string; tenantId: string; email: string; role: string }
+    user: { id: string; tenantId: string; email: string; role: string; name?: string | null; photoUrl?: string | null }
     nextRefreshToken: string
   }> {
     const tokenHash = this.hashToken(token)
@@ -307,6 +327,8 @@ export class AuthService {
         tenantId: current.user.tenantId,
         email: current.user.email,
         role: current.user.role,
+        name: current.user.name,
+        photoUrl: current.user.photoUrl,
       },
       nextRefreshToken,
     }
