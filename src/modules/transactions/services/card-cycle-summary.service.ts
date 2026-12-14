@@ -26,6 +26,12 @@ type CardCycleSummaryRow = {
   latestStatementMonth: string | null
   cycleSpend: number
   effectiveCycleSpend: number
+  /**
+   * Spend of the cycle that just closed while its statement has not synced yet (0 otherwise).
+   * Keeps that money in "to be billed" until the statement lands.
+   */
+  pendingClosedCycleSpend: number
+  pendingClosedEffectiveCycleSpend: number
   adjustedAmount: number
   cycleStart: string
   cycleEnd: string
@@ -152,6 +158,25 @@ export class CardCycleSummaryService {
           0,
         ),
       )
+      const cycleDayPassed = now.getDate() >= cycleDay
+      let pendingClosedCycleSpend = 0
+      let pendingClosedEffectiveCycleSpend = 0
+      if (statementSyncPending && cycleDayPassed) {
+        const closedWindow: BillingWindow = {
+          start: new Date(now.getFullYear(), now.getMonth() - 1, cycleDay),
+          endExclusive: cycleWindow.start,
+        }
+        const closed = await this.aggregateCardSpend(card.id, tenantId, closedWindow)
+        const closedTxns = await this.findTransactionsWithAdjustments(card.id, tenantId, closedWindow)
+        pendingClosedCycleSpend = closed.sumAmount
+        pendingClosedEffectiveCycleSpend = roundMoney(
+          closedTxns.reduce(
+            (sum, transaction) =>
+              sum + effectiveForCycleTxn(Number(transaction.amount), this.mapAdjustment(transaction.adjustment)),
+            0,
+          ),
+        )
+      }
       // "Unsettled" = this cycle's spend so far, shown under that label only while we
       // haven't yet seen a confirming statement for it (statementSyncPending). It's the
       // same figure as cycleSpend/settled - not some separate reconciliation amount -
@@ -180,6 +205,8 @@ export class CardCycleSummaryService {
         latestStatementMonth: latest?.statementMonth ?? null,
         cycleSpend: settled.sumAmount,
         effectiveCycleSpend,
+        pendingClosedCycleSpend,
+        pendingClosedEffectiveCycleSpend,
         adjustedAmount: roundMoney(Math.max(0, settled.sumAmount - effectiveCycleSpend)),
         cycleStart: this.formatDate(cycleWindow.start),
         cycleEnd: this.formatDate(new Date(cycleWindow.endExclusive.getTime() - 86_400_000)),
