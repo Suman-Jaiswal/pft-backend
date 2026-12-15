@@ -1,4 +1,4 @@
-import { BadRequestException, Inject, Injectable } from '@nestjs/common'
+import { BadRequestException, Inject, Injectable, NotFoundException } from '@nestjs/common'
 import { randomUUID } from 'crypto'
 import { Prisma } from '@prisma/client'
 import { PrismaService } from '@/infrastructure/prisma/prisma.service'
@@ -12,6 +12,7 @@ import { UpdatePftSettingsDto } from '@/modules/settings/presentation/dto/update
 import { FdLedgerService, type FdLot } from '@/modules/fd-ledger/fd-ledger.service'
 import { coerceFdPacket } from '@/modules/fd-ledger/fd-packet'
 import { InvestmentsService } from '@/modules/investments/investments.service'
+import { StashBalanceService } from '@/modules/stash/stash-balance.service'
 import {
   isCreatableFiscalHalf,
   isFiscalHalfLocked,
@@ -38,9 +39,11 @@ export type PftSettingsWithComputedStash = PftSettingEntity & {
   fdLots: FdLot[]
 }
 
+export type StashDeductionRow = { id: string; amount: number; note: string; createdAt: string }
+
 export type DeductStashResult = {
-  setting: PftSettingEntity
   appliedDeduction: number
+  entry: StashDeductionRow
 }
 
 const MAX_PLAN_DEFAULT_SLATES = 6
@@ -59,6 +62,7 @@ export class SettingsService {
     private readonly prisma: PrismaService,
     private readonly fdLedger: FdLedgerService,
     private readonly investments: InvestmentsService,
+    private readonly stashBalance: StashBalanceService,
   ) {}
 
   async getPftSettings(tenantId: string): Promise<PftSettingEntity> {
@@ -91,17 +95,10 @@ export class SettingsService {
 
   async getPftSettingsWithComputedStash(tenantId: string): Promise<PftSettingsWithComputedStash> {
     const settings = await this.getPftSettings(tenantId)
-    const [aggregate, fdSummary] = await Promise.all([
-      this.prisma.monthlyPlan.aggregate({
-        where: { tenantId },
-        _sum: { stash: true },
-      }),
-      this.fdLedger.summarize(tenantId),
-    ])
-    const totalStash = Number(aggregate._sum.stash ?? 0)
+    const { stash, fdSummary } = await this.stashBalance.summarize(tenantId)
     return {
       ...settings,
-      computedStashBalance: totalStash - Number(settings.stashDeductions ?? 0),
+      computedStashBalance: stash.balance,
       computedFdBalance: fdSummary.fdBalance,
       remainingFdPackets: fdSummary.remainingPackets,
       brokenFdRupees: fdSummary.brokenFdRupees,
@@ -134,8 +131,8 @@ export class SettingsService {
       dto.defaultGoalPayments === undefined
         ? current.defaultGoalPayments
         : this.normalizeGoalPayments(dto.defaultGoalPayments),
-      dto.defaultSavings ?? current.defaultSavings,
-      dto.defaultStash ?? current.defaultStash,
+      current.defaultSavings,
+      current.defaultStash,
       dto.defaultBills ?? current.defaultBills,
       dto.defaultBasicExpenses ?? current.defaultBasicExpenses,
       dto.defaultOtherExpenses ?? current.defaultOtherExpenses,
@@ -168,8 +165,6 @@ export class SettingsService {
             dto.defaultGoalPayments === undefined
               ? current.defaultGoalPayments
               : this.normalizeGoalPayments(dto.defaultGoalPayments),
-          savings: dto.defaultSavings ?? current.defaultSavings,
-          stash: dto.defaultStash ?? current.defaultStash,
           bills: dto.defaultBills ?? current.defaultBills,
           otherExpenses: dto.defaultOtherExpenses ?? current.defaultOtherExpenses,
         },
@@ -202,74 +197,55 @@ export class SettingsService {
     return this.repository.upsert(updated)
   }
 
-  async deductStash(tenantId: string, actorId: string, amount: number): Promise<DeductStashResult> {
-    const current = await this.getPftSettings(tenantId)
-    const aggregate = await this.prisma.monthlyPlan.aggregate({
-      where: { tenantId },
-      _sum: { stash: true },
-    })
-    const totalStash = Number(aggregate._sum.stash ?? 0)
-    const currentDeductions = Math.max(0, current.stashDeductions)
-    const availableStash = Math.max(0, totalStash - currentDeductions)
+  async deductStash(tenantId: string, actorId: string, amount: number, note = ''): Promise<DeductStashResult> {
+    const { stash } = await this.stashBalance.summarize(tenantId)
+    const availableStash = Math.max(0, stash.balance)
     const requestedDeduction = Math.max(0, amount)
+    if (requestedDeduction <= 0) throw new BadRequestException('Deduction must be greater than zero.')
     if (requestedDeduction > availableStash) {
       throw new BadRequestException(
         `Deduction exceeds current stash balance (available: ₹${availableStash.toLocaleString('en-IN')}).`,
       )
     }
-    const appliedDeduction = requestedDeduction
-    const nextDeductions = currentDeductions + appliedDeduction
-    const updated = new PftSettingEntity(
-      current.id,
-      current.tenantId,
-      current.createdAt,
-      new Date(),
-      current.createdBy,
-      actorId,
-      current.currency,
-      current.defaultSalary,
-      current.defaultOtherSources,
-      current.defaultRent,
-      current.defaultCook,
-      current.defaultLoanRepayment,
-      current.defaultSipMf,
-      current.defaultStocks,
-      current.defaultFd,
-      current.defaultGoalPayments,
-      current.defaultSavings,
-      current.defaultStash,
-      current.defaultBills,
-      current.defaultBasicExpenses,
-      current.defaultOtherExpenses,
-      current.prevLiquidBalance,
-      current.prevMfBalance,
-      current.prevStocksBalance,
-      nextDeductions,
-      current.dashboardYearRange,
-      current.dashboardBaselineVersion,
-      this.normalizePlanDefaultSlates(current.planDefaultSlates, {
-        salary: current.defaultSalary,
-        otherSources: current.defaultOtherSources,
-        rent: current.defaultRent,
-        cook: current.defaultCook,
-        loanRepayment: current.defaultLoanRepayment,
-        sipMf: current.defaultSipMf,
-        stocks: current.defaultStocks,
-        fd: current.defaultFd,
-        goalPayments: current.defaultGoalPayments,
-        savings: current.defaultSavings,
-        stash: current.defaultStash,
-        bills: current.defaultBills,
-        otherExpenses: current.defaultOtherExpenses,
-      }),
-      current.importGmailRefreshToken,
-      current.importGmailEmail,
-      current.importGmailScope,
-      current.importGmailTokenUpdatedAt,
-      current.statementSourceConfig,
-    )
-    const setting = await this.repository.upsert(updated)
-    return { setting, appliedDeduction }
+    const entry = await this.prisma.stashDeduction.create({
+      data: { tenantId, amount: requestedDeduction, note: note.trim().slice(0, 200), createdBy: actorId },
+    })
+    return {
+      appliedDeduction: requestedDeduction,
+      entry: this.toDeductionRow(entry),
+    }
+  }
+
+  private toDeductionRow(row: { id: string; amount: unknown; note: string; createdAt: Date }) {
+    return {
+      id: row.id,
+      amount: Number(row.amount),
+      note: row.note,
+      createdAt: row.createdAt.toISOString(),
+    }
+  }
+
+  /** Logged deductions (newest first) plus the untracked total made before the log existed. */
+  async listStashDeductions(tenantId: string) {
+    const [rows, settings] = await Promise.all([
+      this.prisma.stashDeduction.findMany({ where: { tenantId }, orderBy: { createdAt: 'desc' } }),
+      this.getPftSettings(tenantId),
+    ])
+    const items = rows.map((row) => this.toDeductionRow(row))
+    const legacyTotal = Math.max(0, settings.stashDeductions)
+    return {
+      legacyTotal,
+      total: legacyTotal + items.reduce((sum, item) => sum + item.amount, 0),
+      items,
+    }
+  }
+
+  /** Reverting just removes the entry, which hands the amount back to the stash. */
+  async revertStashDeduction(tenantId: string, id: string) {
+    const existing = await this.prisma.stashDeduction.findFirst({ where: { id, tenantId } })
+    if (!existing) throw new NotFoundException('Stash deduction not found.')
+    await this.prisma.stashDeduction.delete({ where: { id } })
+    return { revertedAmount: Number(existing.amount) }
   }
 
   breakFd(tenantId: string, actorId: string, quantity: number, amount?: number) {
@@ -470,8 +446,6 @@ export class SettingsService {
       stocks: number
       fd: { amount: number; quantity: number }
       goalPayments: Array<{ id: string; name: string; amount: number }>
-      savings: number
-      stash: number
       bills: number
       otherExpenses: number
     },
@@ -515,8 +489,6 @@ export class SettingsService {
             sourceDefaults.goalPayments === undefined
               ? defaults.goalPayments
               : this.normalizeGoalPayments(sourceDefaults.goalPayments),
-          savings: toFiniteNumber(sourceDefaults.savings ?? defaults.savings),
-          stash: toFiniteNumber(sourceDefaults.stash ?? defaults.stash),
           bills: toFiniteNumber(sourceDefaults.bills ?? defaults.bills),
           otherExpenses: toFiniteNumber(sourceDefaults.otherExpenses ?? defaults.otherExpenses),
         },

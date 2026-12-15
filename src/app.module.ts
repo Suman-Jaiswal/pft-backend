@@ -16,6 +16,7 @@ import { ImportJobsModule } from '@/modules/import-jobs/import-jobs.module'
 import { GoalsModule } from '@/modules/goals/goals.module'
 import { FdLedgerModule } from '@/modules/fd-ledger/fd-ledger.module'
 import { InvestmentsModule } from '@/modules/investments/investments.module'
+import { StashModule } from '@/modules/stash/stash.module'
 import { ScratchPadsModule } from '@/modules/scratch-pads/scratch-pads.module'
 
 @Module({
@@ -24,6 +25,7 @@ import { ScratchPadsModule } from '@/modules/scratch-pads/scratch-pads.module'
     PrismaModule,
     FdLedgerModule,
     InvestmentsModule,
+    StashModule,
     AuthModule,
     UsersModule,
     SettingsModule,

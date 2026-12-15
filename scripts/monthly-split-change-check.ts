@@ -34,7 +34,7 @@ function main(): void {
     },
     {
       file: resolve(root, 'src/modules/monthly-plans/monthly-plans.service.ts'),
-      tokens: ['otherSources', 'sipMf', 'stocks', 'fd', 'savings', 'stash'],
+      tokens: ['otherSources', 'sipMf', 'stocks', 'fd'],
     },
     {
       file: resolve(root, 'scripts/reconcile-migration.ts'),

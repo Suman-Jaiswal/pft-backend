@@ -92,7 +92,21 @@ export class SettingsController {
   @Roles(Role.ADMIN, Role.USER)
   @ApiOperation({ summary: 'Deduct stash [AUTH: JWT]' })
   async deductStash(@Req() req: ReqUser, @Body() dto: DeductStashDto) {
-    return ok(await this.settingsService.deductStash(req.user.tenantId, req.user.sub, dto.amount))
+    return ok(await this.settingsService.deductStash(req.user.tenantId, req.user.sub, dto.amount, dto.note))
+  }
+
+  @Get('stash/deductions')
+  @Roles(Role.ADMIN, Role.USER)
+  @ApiOperation({ summary: 'List stash deductions [AUTH: JWT]' })
+  async listStashDeductions(@Req() req: ReqUser) {
+    return ok(await this.settingsService.listStashDeductions(req.user.tenantId))
+  }
+
+  @Delete('stash/deductions/:id')
+  @Roles(Role.ADMIN, Role.USER)
+  @ApiOperation({ summary: 'Revert a stash deduction [AUTH: JWT]' })
+  async revertStashDeduction(@Req() req: ReqUser, @Param('id') id: string) {
+    return ok(await this.settingsService.revertStashDeduction(req.user.tenantId, id))
   }
 
   @Post('fd/break')

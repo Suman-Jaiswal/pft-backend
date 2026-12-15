@@ -14,8 +14,6 @@ describe('monthly split calculator', () => {
     cook: 4000,
     bills: 7000,
     sipMf: 10000,
-    savings: 3000,
-    stash: 4000,
     stocks: 5000,
     fd: { amount: 2000, quantity: 3 },
     otherExpenses: 1500,
@@ -33,14 +31,14 @@ describe('monthly split calculator', () => {
   })
 
   it('computes savings allocation', () => {
-    expect(calcSavingsAllocation(input)).toBe(25000)
+    expect(calcSavingsAllocation(input)).toBe(18000)
   })
 
   it('computes total out', () => {
-    expect(calcTotalOut(input)).toBe(77000)
+    expect(calcTotalOut(input)).toBe(70000)
   })
 
   it('computes free cash', () => {
-    expect(calcFreeCash(input)).toBe(48000)
+    expect(calcFreeCash(input)).toBe(55000)
   })
 })

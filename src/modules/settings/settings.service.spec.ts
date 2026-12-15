@@ -3,6 +3,7 @@ import { IPftSettingRepository } from '@/modules/settings/domain/repositories/pf
 import { SettingsService } from '@/modules/settings/settings.service'
 import { FdLedgerService } from '@/modules/fd-ledger/fd-ledger.service'
 import { InvestmentsService } from '@/modules/investments/investments.service'
+import { StashBalanceService } from '@/modules/stash/stash-balance.service'
 
 function currentSetting(): PftSettingEntity {
   const now = new Date('2026-01-01T00:00:00.000Z')
@@ -57,11 +58,18 @@ describe('SettingsService investment opening balance updates', () => {
   const investments = {
     lockAndValidateOpeningBalance: jest.fn(),
   }
+  const stashBalance = {
+    summarize: jest.fn(),
+  }
+  const prisma = {
+    stashDeduction: { create: jest.fn(), findMany: jest.fn(), findFirst: jest.fn(), delete: jest.fn() },
+  }
   const service = new SettingsService(
     repository as unknown as IPftSettingRepository,
-    {} as never,
+    prisma as never,
     fdLedger as unknown as FdLedgerService,
     investments as unknown as InvestmentsService,
+    stashBalance as unknown as StashBalanceService,
   )
 
   beforeEach(() => {
@@ -125,5 +133,55 @@ describe('SettingsService investment opening balance updates', () => {
     expect(repository.upsert).toHaveBeenCalledWith(
       expect.objectContaining({ defaultSalary: 125_000 }),
     )
+  })
+
+  describe('stash deductions', () => {
+    const stashSummary = (balance: number) => ({
+      stash: { inflows: balance, sources: {}, deductions: 0, balance },
+      fdSummary: { remainingPackets: 0, fdBalance: 0, brokenFdRupees: 0, lots: [] },
+      brokenGoalsRupees: 0,
+    })
+
+    it('logs a deduction against the full stash balance (including FD/goal breaks)', async () => {
+      stashBalance.summarize.mockResolvedValue(stashSummary(12_000))
+      prisma.stashDeduction.create.mockResolvedValue({
+        id: 'sd-1',
+        amount: 9_000,
+        note: 'Rent',
+        createdAt: new Date('2026-12-15T00:00:00Z'),
+      })
+
+      const result = await service.deductStash('tenant-1', 'user-2', 9_000, ' Rent ')
+
+      expect(result.appliedDeduction).toBe(9_000)
+      expect(prisma.stashDeduction.create).toHaveBeenCalledWith({
+        data: { tenantId: 'tenant-1', amount: 9_000, note: 'Rent', createdBy: 'user-2' },
+      })
+      expect(result.entry.id).toBe('sd-1')
+    })
+
+    it('reverts a deduction by deleting its entry', async () => {
+      prisma.stashDeduction.findFirst.mockResolvedValue({ id: 'sd-1', amount: 250 })
+
+      await expect(service.revertStashDeduction('tenant-1', 'sd-1')).resolves.toEqual({ revertedAmount: 250 })
+      expect(prisma.stashDeduction.delete).toHaveBeenCalledWith({ where: { id: 'sd-1' } })
+
+      prisma.stashDeduction.findFirst.mockResolvedValue(null)
+      await expect(service.revertStashDeduction('tenant-1', 'nope')).rejects.toThrow(/not found/)
+    })
+
+    it('rejects a deduction above the stash balance', async () => {
+      stashBalance.summarize.mockResolvedValue(stashSummary(5_000))
+
+      await expect(service.deductStash('tenant-1', 'user-2', 5_001)).rejects.toThrow(/exceeds current stash balance/)
+    })
+
+    it('reports the shared stash balance in computed settings', async () => {
+      stashBalance.summarize.mockResolvedValue(stashSummary(12_510.82))
+
+      const result = await service.getPftSettingsWithComputedStash('tenant-1')
+
+      expect(result.computedStashBalance).toBe(12_510.82)
+    })
   })
 })

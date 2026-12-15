@@ -19,8 +19,6 @@ export class UpsertMonthlyPlanDto {
   @ApiPropertyOptional() @IsOptional() @IsNumber() basicCcSpent?: number
   @ApiPropertyOptional() @IsOptional() @IsNumber() stocks?: number
   @ApiPropertyOptional() @IsOptional() @IsObject() fd?: { amount: number; quantity: number }
-  @ApiPropertyOptional() @IsOptional() @IsNumber() savings?: number
-  @ApiPropertyOptional() @IsOptional() @IsNumber() stash?: number
   @ApiPropertyOptional() @IsOptional() @IsNumber() otherExpenses?: number
   @ApiPropertyOptional() @IsOptional() @IsNumber() salary?: number
   @ApiPropertyOptional() @IsOptional() @IsNumber() otherSources?: number

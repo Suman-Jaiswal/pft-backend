@@ -6,24 +6,16 @@ import {
   MONTHLY_PLAN_REPOSITORY,
 } from '@/modules/monthly-plans/domain/repositories/monthly-plan.repository'
 import { z } from 'zod'
+import {
+  normalizeCustomExpenses,
+  normalizeGoalPayments,
+  normalizeLoanPayments,
+} from '@/modules/monthly-plans/plan-normalizers'
+import { aggregatePlans, computeStash, planStash } from '@/modules/monthly-plans/plan-aggregates'
 import { PrismaService } from '@/infrastructure/prisma/prisma.service'
 import { FdLedgerService } from '@/modules/fd-ledger/fd-ledger.service'
 import { InvestmentsService } from '@/modules/investments/investments.service'
 
-const loanPaymentSchema = z.object({
-  id: z.string().trim().min(1),
-  name: z.string().trim().min(1),
-  amount: z.number().finite(),
-})
-
-const customExpenseSchema = z.object({
-  label: z.string().trim().min(1),
-  amount: z.number().finite(),
-})
-
-const loanPaymentsArraySchema = z.array(loanPaymentSchema)
-const goalPaymentsArraySchema = z.array(loanPaymentSchema)
-const customExpensesArraySchema = z.array(customExpenseSchema)
 const banksSchema = z.record(z.string(), z.number().finite())
 
 @Injectable()
@@ -35,35 +27,16 @@ export class MonthlyPlansService {
     private readonly investments: InvestmentsService,
   ) {}
 
-  private normalizeLoanPayments(items: unknown): Array<{ id: string; name: string; amount: number }> {
-    if (!Array.isArray(items)) return []
-    return loanPaymentsArraySchema.safeParse(items).success
-      ? (items as Array<{ id: string; name: string; amount: number }>)
-      : []
+  private normalizeLoanPayments(items: unknown) {
+    return normalizeLoanPayments(items)
   }
 
-  private normalizeGoalPayments(items: unknown): Array<{ id: string; name: string; amount: number }> {
-    if (!Array.isArray(items)) return []
-    const parsed = goalPaymentsArraySchema.safeParse(items)
-    if (parsed.success) return parsed.data
-    const coerced: Array<{ id: string; name: string; amount: number }> = []
-    for (const item of items) {
-      if (!item || typeof item !== 'object' || Array.isArray(item)) continue
-      const row = item as Record<string, unknown>
-      const id = String(row.id ?? '').trim()
-      const name = String(row.name ?? '').trim()
-      const amount = Number(row.amount ?? 0)
-      if (!id || !Number.isFinite(amount)) continue
-      coerced.push({ id, name: name || id, amount })
-    }
-    return coerced
+  private normalizeGoalPayments(items: unknown) {
+    return normalizeGoalPayments(items)
   }
 
-  private normalizeCustomExpenses(items: unknown): Array<{ label: string; amount: number }> {
-    if (!Array.isArray(items)) return []
-    return customExpensesArraySchema.safeParse(items).success
-      ? (items as Array<{ label: string; amount: number }>)
-      : []
+  private normalizeCustomExpenses(items: unknown) {
+    return normalizeCustomExpenses(items)
   }
 
   private normalizeBanks(value: unknown): Record<string, number> {
@@ -86,7 +59,7 @@ export class MonthlyPlansService {
   }
 
   async getDashboardSummary(tenantId: string) {
-    const [plans, settings, activeLoans, brokenGoalsSummary, fdSummary, investmentSummary] = await Promise.all([
+    const [plans, settings, activeLoans, brokenGoalsSummary, fdSummary, investmentSummary, loggedDeductions] = await Promise.all([
       this.repository.listByTenant(tenantId),
       this.prisma.pftSetting.findFirst({ where: { tenantId } }),
       this.prisma.loan.findMany({
@@ -109,6 +82,7 @@ export class MonthlyPlansService {
       }),
       this.fdLedger.summarize(tenantId),
       this.investments.summarize(tenantId),
+      this.prisma.stashDeduction.aggregate({ where: { tenantId }, _sum: { amount: true } }),
     ])
     const brokenGoalsRupees = Number(brokenGoalsSummary._sum.amount ?? 0)
 
@@ -117,64 +91,26 @@ export class MonthlyPlansService {
     const currentYear = currentDate.getFullYear()
     const currentPlan = plans.find((plan) => plan.month === currentMonth && plan.year === currentYear) ?? null
 
-    const paidByLoanId: Record<string, number> = {}
-    let totalStash = 0
-    let totalPositiveSavings = 0
-    let totalDeficitWithdrawals = 0
-    let savingsCash = 0
-    let goalsFunded = 0
+    const totals = aggregatePlans(plans, (value) => this.fdLedger.normalizePacket(value))
+    const { paidByLoanId } = totals
 
-    for (const plan of plans) {
-      totalStash += Number(plan.stash ?? 0)
-      const savings = Number(plan.savings ?? 0)
-      const fd = this.fdLedger.normalizePacket(plan.fd)
-      const stocks = Number(plan.stocks ?? 0)
-      const sipMf = Number(plan.sipMf ?? 0)
-      const goalPayments = this.normalizeGoalPayments(plan.goalPayments as unknown)
-        .reduce((sum, row) => sum + Math.max(0, Number(row.amount ?? 0)), 0)
-      savingsCash += Math.max(0, savings)
-      goalsFunded += goalPayments
-      totalPositiveSavings += Math.max(0, savings)
+    const goalsTotal = Math.max(0, totals.goalsFunded - brokenGoalsRupees)
+    const soldInvestments = investmentSummary.soldMfRupees + investmentSummary.soldStocksRupees
 
-      const income = Number(plan.salary ?? 0) + Number(plan.otherSources ?? 0)
-      const loanPayments = this.normalizeLoanPayments(plan.loanPayments as unknown)
-        .reduce((sum, row) => sum + Number(row.amount ?? 0), 0)
-      const customExpenses = this.normalizeCustomExpenses(plan.customExpenses as unknown)
-        .reduce((sum, row) => sum + Number(row.amount ?? 0), 0)
-      const expenses =
-        Number(plan.rent ?? 0) +
-        Number(plan.cook ?? 0) +
-        Number(plan.bills ?? 0) +
-        Number(plan.otherExpenses ?? 0) +
-        loanPayments +
-        customExpenses
-      const investment = Math.max(0, stocks + sipMf)
-      const liquid = Math.max(0, savings + Number(plan.stash ?? 0) + goalPayments)
-      const fdOut = fd.amount * fd.quantity
-      const deficit = Math.max(0, expenses + investment + liquid + fdOut - income)
-      totalDeficitWithdrawals += deficit
+    // Stash is the single cash pot: each month's remainder (can be negative), FD/goal breaks and
+    // investment sales fill it; manual deductions draw from it.
+    const stash = computeStash({
+      planStash: totals.totalStash,
+      openingBalance: Number(settings?.prevLiquidBalance ?? 0),
+      brokenFdRupees: fdSummary.brokenFdRupees,
+      brokenGoalsRupees,
+      investmentSales: soldInvestments,
+      deductions: Number(settings?.stashDeductions ?? 0) + Number(loggedDeductions._sum.amount ?? 0),
+    })
 
-      for (const entry of this.normalizeLoanPayments(plan.loanPayments as unknown)) {
-        const current = paidByLoanId[entry.id] ?? 0
-        paidByLoanId[entry.id] = current + Number(entry.amount ?? 0)
-      }
-    }
-
-    const goalsTotal = Math.max(0, goalsFunded - brokenGoalsRupees)
-    const prevLiquid = Number(settings?.prevLiquidBalance ?? 0)
-    const stashDeductions = Number(settings?.stashDeductions ?? 0)
-    const soldInvestments =
-      investmentSummary.soldMfRupees + investmentSummary.soldStocksRupees
-
-    const cashLike =
-      prevLiquid +
-      totalPositiveSavings +
-      fdSummary.brokenFdRupees +
-      brokenGoalsRupees +
-      soldInvestments -
-      totalDeficitWithdrawals
     const fd = fdSummary.fdBalance
-    const liquid = cashLike + goalsTotal + fd
+    // "Savings" corpus = money earmarked in goals and locked in FDs (cash lives in stash).
+    const liquid = goalsTotal + fd
     const stocks = investmentSummary.stocksBalance
     const mf = investmentSummary.mfBalance
     const investment = investmentSummary.investmentBalance
@@ -188,8 +124,6 @@ export class MonthlyPlansService {
     return {
       currentPlan,
       corpus: {
-        cashLike,
-        savingsCash,
         goalsTotal,
         brokenGoals: brokenGoalsRupees,
         fd,
@@ -198,12 +132,12 @@ export class MonthlyPlansService {
         mf,
         investment,
         total: corpusTotal,
-        deficitWithdrawals: totalDeficitWithdrawals,
-      },
+        },
       stash: {
-        totalAccumulated: totalStash,
-        deductions: stashDeductions,
-        balance: totalStash - stashDeductions,
+        totalAccumulated: stash.inflows,
+        deductions: stash.deductions,
+        balance: stash.balance,
+        sources: stash.sources,
       },
       fd: {
         remainingPackets: fdSummary.remainingPackets,
@@ -234,6 +168,28 @@ export class MonthlyPlansService {
       const mergedCustomExpenses = this.normalizeCustomExpenses(dto.customExpenses ?? [])
       const fd = dto.fd === undefined ? undefined : this.fdLedger.normalizePacket(dto.fd)
 
+      const existing = await this.repository.findCurrent(tenantId, dto.month, dto.year)
+      const pick = <K extends keyof UpsertMonthlyPlanDto>(key: K) =>
+        dto[key] === undefined ? (existing as Record<string, unknown> | null)?.[key as string] : dto[key]
+      // Stash is derived: income minus every outflow, recomputed from the merged plan on each write.
+      const stash = planStash(
+        {
+          salary: pick('salary'),
+          otherSources: pick('otherSources'),
+          rent: pick('rent'),
+          cook: pick('cook'),
+          bills: pick('bills'),
+          otherExpenses: pick('otherExpenses'),
+          sipMf: pick('sipMf'),
+          stocks: pick('stocks'),
+          fd: fd ?? existing?.fd,
+          loanPayments: pick('loanPayments'),
+          goalPayments: pick('goalPayments'),
+          customExpenses: dto.customExpenses === undefined ? existing?.customExpenses : dto.customExpenses,
+        },
+        (value) => this.fdLedger.normalizePacket(value),
+      )
+
       const updateData: Prisma.MonthlyPlanUpdateInput = {
           rent: dto.rent,
           cook: dto.cook,
@@ -250,8 +206,8 @@ export class MonthlyPlansService {
               : this.normalizeGoalPayments(dto.goalPayments) as never,
           stocks: dto.stocks,
           fd: fd as Prisma.InputJsonValue | undefined,
-          savings: dto.savings,
-          stash: dto.stash,
+          savings: 0,
+          stash,
           otherExpenses: dto.otherExpenses,
           customExpenses: mergedCustomExpenses as never,
           salary: dto.salary,
@@ -273,8 +229,8 @@ export class MonthlyPlansService {
           goalPayments: this.normalizeGoalPayments(dto.goalPayments ?? []) as never,
           stocks: dto.stocks ?? 0,
           fd: (fd ?? { amount: 0, quantity: 0 }) as Prisma.InputJsonValue,
-          savings: dto.savings ?? 0,
-          stash: dto.stash ?? 0,
+          savings: 0,
+          stash,
           otherExpenses: dto.otherExpenses ?? 0,
           customExpenses: this.normalizeCustomExpenses(dto.customExpenses ?? []) as never,
           salary: dto.salary ?? 0,

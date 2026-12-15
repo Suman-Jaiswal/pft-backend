@@ -125,6 +125,17 @@ model GoalLedgerEntry {
   @@index([tenantId, kind, createdAt], map: "idx_goal_ledger_tenant_kind_created")
 }
 
+model StashDeduction {
+  id        String   @id @default(cuid())
+  tenantId  String
+  amount    Decimal
+  note      String   @default("")
+  createdAt DateTime @default(now())
+  createdBy String
+
+  @@index([tenantId, createdAt], map: "idx_stash_deduction_tenant_created")
+}
+
 model FdLedgerEntry {
   id            String          @id @default(cuid())
   tenantId      String

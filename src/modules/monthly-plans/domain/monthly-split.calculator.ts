@@ -5,8 +5,6 @@ export type MonthlySplitCalculatorInput = {
   cook: number
   bills: number
   sipMf: number
-  savings: number
-  stash: number
   stocks: number
   fd: { amount: number; quantity: number }
   otherExpenses: number
@@ -45,9 +43,9 @@ export function calcExpenseOut(
 }
 
 export function calcSavingsAllocation(
-  input: Pick<MonthlySplitCalculatorInput, 'sipMf' | 'savings' | 'stash' | 'goalPaymentsTotal'>,
+  input: Pick<MonthlySplitCalculatorInput, 'sipMf' | 'goalPaymentsTotal'>,
 ): number {
-  return input.sipMf + input.savings + input.stash + input.goalPaymentsTotal
+  return input.sipMf + input.goalPaymentsTotal
 }
 
 export function calcTotalOut(input: MonthlySplitCalculatorInput): number {

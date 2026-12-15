@@ -40,6 +40,7 @@ describe('MonthlyPlansService', () => {
     pftSetting: { findFirst: jest.fn() },
     loan: { findMany: jest.fn() },
     goalLedgerEntry: { aggregate: jest.fn() },
+    stashDeduction: { aggregate: jest.fn() },
   }
   const fdLedger = {
     summarize: jest.fn(),
@@ -69,6 +70,7 @@ describe('MonthlyPlansService', () => {
       stashDeductions: 0,
     })
     prisma.loan.findMany.mockResolvedValue([])
+    prisma.stashDeduction.aggregate.mockResolvedValue({ _sum: { amount: 0 } })
     prisma.goalLedgerEntry.aggregate.mockResolvedValue({ _sum: { amount: 0 } })
     fdLedger.summarize.mockResolvedValue({
       remainingPackets: 0,
@@ -85,11 +87,9 @@ describe('MonthlyPlansService', () => {
     })
   })
 
-  it('keeps goalPayments out of cashLike and still uses them in deficit math', async () => {
+  it('keeps goalPayments in goals and deducts them from the monthly stash remainder', async () => {
     repository.listByTenant.mockResolvedValue([
       basePlan({
-        savings: 0,
-        stash: 2_000,
         salary: 100_000,
         goalPayments: [
           { id: 'goal-1', name: 'Emergency', amount: 7_000 },
@@ -100,19 +100,14 @@ describe('MonthlyPlansService', () => {
 
     const covered = await service.getDashboardSummary('tenant-1')
 
-    // Goals stay in their own bucket; cashLike is the free buffer only.
-    expect(covered.corpus.cashLike).toBe(0)
-    expect(covered.corpus.savingsCash).toBe(0)
+    // Goals stay in their own bucket; there is no liquid-cash bucket any more.
     expect(covered.corpus.goalsTotal).toBe(10_000)
     expect(covered.corpus.liquid).toBe(10_000)
     expect(covered.corpus.total).toBe(10_000)
-    expect(covered.corpus.deficitWithdrawals).toBe(0)
-    expect(covered.stash.balance).toBe(2_000)
+    expect(covered.stash.balance).toBe(90_000)
 
     repository.listByTenant.mockResolvedValue([
       basePlan({
-        savings: 0,
-        stash: 0,
         salary: 5_000,
         goalPayments: [{ id: 'goal-1', name: 'Emergency', amount: 10_000 }],
       }),
@@ -120,19 +115,15 @@ describe('MonthlyPlansService', () => {
 
     const deficitCase = await service.getDashboardSummary('tenant-1')
 
-    // liquid out = 10_000 goals → deficit vs ₹5_000 income = 5_000
-    // cashLike is not topped up by goals, so the deficit hits the free buffer.
-    expect(deficitCase.corpus.deficitWithdrawals).toBe(5_000)
+    // income 5_000 − goals 10_000 → this month's stash is −5_000.
     expect(deficitCase.corpus.goalsTotal).toBe(10_000)
-    expect(deficitCase.corpus.cashLike).toBe(-5_000)
-    expect(deficitCase.corpus.liquid).toBe(5_000)
-    expect(deficitCase.stash.balance).toBe(0)
+    expect(deficitCase.corpus.liquid).toBe(10_000)
+    expect(deficitCase.stash.balance).toBe(-5_000)
   })
 
   it('still counts goalPayments when amounts are stored as strings', async () => {
     repository.listByTenant.mockResolvedValue([
       basePlan({
-        savings: 0,
         goalPayments: [
           { id: 'goal-1', name: 'Emergency', amount: '7000' },
           { id: 'goal-2', name: 'Travel', amount: 3_000 },
@@ -148,14 +139,14 @@ describe('MonthlyPlansService', () => {
     const summary = await service.getDashboardSummary('tenant-1')
 
     expect(summary.corpus.goalsTotal).toBe(10_000)
-    expect(summary.corpus.savingsCash).toBe(0)
-    expect(summary.corpus.cashLike).toBe(40_000)
+    // Opening balance seeds the stash; plan remainder = 100_000 − 10_000.
+    expect(summary.stash.balance).toBe(130_000)
+    expect(summary.stash.sources.openingBalance).toBe(40_000)
   })
 
-  it('moves a partial goal break into cashLike and leaves the rest in goals', async () => {
+  it('moves a partial goal break into stash and leaves the rest in goals', async () => {
     repository.listByTenant.mockResolvedValue([
       basePlan({
-        savings: 5_000,
         goalPayments: [
           { id: 'goal-live', name: 'Travel', amount: 3_000 },
           { id: 'goal-broke', name: 'Emergency', amount: 8_000 },
@@ -173,11 +164,13 @@ describe('MonthlyPlansService', () => {
 
     expect(summary.corpus.goalsTotal).toBe(8_000)
     expect(summary.corpus.brokenGoals).toBe(3_000)
-    expect(summary.corpus.cashLike).toBe(18_000)
-    expect(summary.corpus.liquid).toBe(26_000)
+    // stash = plan remainder (100_000 − 11_000) + opening 10_000 + goal break 3_000
+    expect(summary.stash.balance).toBe(102_000)
+    expect(summary.stash.sources.goalBreaks).toBe(3_000)
+    expect(summary.corpus.liquid).toBe(8_000)
   })
 
-  it('moves investment sale proceeds to cash while conserving total corpus', async () => {
+  it('moves investment sale proceeds to stash while conserving total wealth', async () => {
     repository.listByTenant.mockResolvedValue([
       basePlan({ sipMf: 20_000, stocks: 30_000 }),
     ] as never)
@@ -196,14 +189,18 @@ describe('MonthlyPlansService', () => {
 
     const summary = await service.getDashboardSummary('tenant-1')
 
-    expect(summary.corpus.cashLike).toBe(18_000)
+    // remainder 100_000 − 50_000 + opening 5_000 + sales 13_000
+    expect(summary.stash.balance).toBe(68_000)
+    expect(summary.stash.sources.investmentSales).toBe(13_000)
     expect(summary.corpus.mf).toBe(15_000)
     expect(summary.corpus.stocks).toBe(32_000)
     expect(summary.corpus.investment).toBe(47_000)
-    expect(summary.corpus.total).toBe(65_000)
+    // corpus no longer includes cash; corpus + stash is unchanged (47_000 + 68_000)
+    expect(summary.corpus.total).toBe(47_000)
+    expect(summary.corpus.total + summary.stash.balance).toBe(115_000)
   })
 
-  it('keeps gross investment allocations in deficit math and FD values in FD summary', async () => {
+  it('keeps gross investment allocations in the stash remainder and FD values in FD summary', async () => {
     repository.listByTenant.mockResolvedValue([
       basePlan({ salary: 10_000, sipMf: 20_000, stocks: 30_000 }),
     ] as never)
@@ -228,9 +225,50 @@ describe('MonthlyPlansService', () => {
 
     const summary = await service.getDashboardSummary('tenant-1')
 
-    expect(summary.corpus.deficitWithdrawals).toBe(40_000)
+    // −40_000 remainder + opening 5_000 + sales 13_000 + FD break 3_000
+    expect(summary.stash.balance).toBe(-19_000)
     expect(summary.corpus.fd).toBe(7_000)
     expect(summary.fd.brokenRupees).toBe(3_000)
+  })
+
+  it('fills stash from FD and goal breaks and adds negative months and subtracts deductions', async () => {
+    repository.listByTenant.mockResolvedValue([
+      basePlan({ salary: 10_000, sipMf: 20_000, stocks: 30_000 }),
+    ] as never)
+    prisma.pftSetting.findFirst.mockResolvedValue({
+      prevLiquidBalance: 5_000,
+      prevInvestmentBalance: 0,
+      stashDeductions: 1_500,
+    })
+    prisma.goalLedgerEntry.aggregate.mockResolvedValue({ _sum: { amount: 4_000 } })
+    fdLedger.summarize.mockResolvedValue({
+      remainingPackets: 1,
+      fdBalance: 7_000,
+      brokenFdRupees: 3_000,
+      lots: [],
+    })
+    investments.summarize.mockResolvedValue({
+      mfBalance: 0,
+      stocksBalance: 0,
+      soldMfRupees: 2_000,
+      soldStocksRupees: 1_000,
+      investmentBalance: 0,
+    })
+
+    const summary = await service.getDashboardSummary('tenant-1')
+
+    // plan remainder = 10_000 − 20_000 − 30_000 = −40_000
+    expect(summary.stash.sources).toEqual({
+      plan: -40_000,
+      openingBalance: 5_000,
+      fdBreaks: 3_000,
+      goalBreaks: 4_000,
+      investmentSales: 3_000,
+    })
+    expect(summary.stash.totalAccumulated).toBe(-25_000)
+    expect(summary.stash.deductions).toBe(1_500)
+    expect(summary.stash.balance).toBe(-26_500)
+    expect('cashLike' in summary.corpus).toBe(false)
   })
 
   it('locks and validates investments before writing a plan, then preserves FD sync', async () => {
@@ -252,6 +290,11 @@ describe('MonthlyPlansService', () => {
       fd: { amount: 2_000, quantity: 1 },
     } as never)
 
+    const written = upsertMonthlyPlan.mock.calls[0][0]
+    // salary 0 − sip 7_000 − stocks 4_000 − FD 2_000
+    expect(written.create.stash).toBe(-13_000)
+    expect(written.update.stash).toBe(-13_000)
+    expect(written.create.savings).toBe(0)
     expect(investments.lockAndValidatePlanWrite).toHaveBeenCalledWith(
       'tenant-1',
       2026,

@@ -16,8 +16,6 @@ export class UpdatePftSettingsDto {
   @ApiPropertyOptional() @IsNumber() @IsOptional() defaultStocks?: number
   @ApiPropertyOptional() @IsObject() @IsOptional() defaultFd?: { amount: number; quantity: number }
   @ApiPropertyOptional({ type: 'array' }) @IsArray() @IsOptional() defaultGoalPayments?: unknown[]
-  @ApiPropertyOptional() @IsNumber() @IsOptional() defaultSavings?: number
-  @ApiPropertyOptional() @IsNumber() @IsOptional() defaultStash?: number
   @ApiPropertyOptional() @IsNumber() @IsOptional() defaultBills?: number
   @ApiPropertyOptional() @IsNumber() @IsOptional() defaultBasicExpenses?: number
   @ApiPropertyOptional() @IsNumber() @IsOptional() defaultOtherExpenses?: number
