@@ -71,6 +71,19 @@ export function deriveStatementMonthFromDueDate(dueIsoDate: string): string {
   return `${derivedYear}-${String(derivedMonth).padStart(2, '0')}`
 }
 
+/**
+ * Zero-balance statements often carry no due date. Statement month is derived as "month before the
+ * due date", so the stand-in due date is the 1st of the month after the intended statement month.
+ */
+export function fallbackDueDateForStatementMonth(statementMonth: string): string {
+  const [yearRaw, monthRaw] = statementMonth.split('-')
+  const year = Number(yearRaw)
+  const month = Number(monthRaw)
+  const nextYear = month === 12 ? year + 1 : year
+  const nextMonth = month === 12 ? 1 : month + 1
+  return `${nextYear}-${String(nextMonth).padStart(2, '0')}-01`
+}
+
 export function normalizeStatementAmounts(minimumAmountDue: number, totalAmountDue: number): {
   minimumAmountDue: number
   totalAmountDue: number
@@ -230,6 +243,7 @@ export class CcStatementsImportService {
         }
       }
 
+      const fallbackDueDate = fallbackDueDateForStatementMonth(intendedMonth)
       const message = await this.fetchLatestMessageByLabel(tenantId, source.labelName)
       if (!message) {
         this.logger.warn(`[SOURCE_SKIP] card=${source.cardKey} label="${source.labelName}" reason=no_message`)
@@ -257,9 +271,21 @@ export class CcStatementsImportService {
         payload: message.payload,
       })
 
-      const parsed = source.flow === 'direct'
-        ? await this.parseDirectStatement(source.cardKey, source.labelName, message.subject, message.body)
-        : await this.parsePdfStatement(tenantId, message, source)
+      let parsed = source.flow === 'direct'
+        ? await this.parseDirectStatement(source.cardKey, source.labelName, message.subject, message.body, fallbackDueDate)
+        : await this.parsePdfStatement(tenantId, message, source, fallbackDueDate)
+
+      // Some banks put the amounts only in the attached PDF even for "direct" (email body) sources.
+      if (!parsed && source.flow === 'direct' && this.findFirstPdfAttachment(message.payload)?.attachmentId) {
+        this.logger.log(`[DIRECT_PDF_FALLBACK] card=${source.cardKey} reason=body_parse_incomplete`)
+        try {
+          parsed = await this.parsePdfStatement(tenantId, message, source, fallbackDueDate)
+        } catch (error) {
+          this.logger.warn(
+            `[DIRECT_PDF_FALLBACK_FAIL] card=${source.cardKey} error="${this.compact(error instanceof Error ? error.message : String(error))}"`,
+          )
+        }
+      }
       this.logVerbose(source.cardKey, 'SOURCE_PARSED_RESULT', parsed ?? null)
 
       if (!parsed) {
@@ -466,13 +492,14 @@ export class CcStatementsImportService {
     labelName: string,
     subject: string,
     body: string,
+    fallbackDueDate: string,
   ): Promise<ParsedStatement | null> {
     this.logVerbose(cardKey, 'DIRECT_INPUT_FULL', {
       labelName,
       subject,
       body,
     })
-    const gemini = await this.parseStatementTextWithGemini(body, labelName, subject)
+    const gemini = await this.parseStatementTextWithGemini(body, labelName, subject, fallbackDueDate)
     if (gemini) {
       this.logger.log(`[DIRECT_GEMINI_PARSE_OK] card=${cardKey}`)
       this.logVerbose(cardKey, 'DIRECT_OUTPUT_FULL', gemini)
@@ -488,6 +515,7 @@ export class CcStatementsImportService {
     tenantId: string,
     message: { id: string; subject: string; payload: gmail_v1.Schema$MessagePart | undefined },
     source: StatementSource,
+    fallbackDueDate: string,
   ): Promise<ParsedStatement | null> {
     this.logger.log(`[PDF_FLOW_START] card=${source.cardKey} label="${source.labelName}"`)
     const attachment = this.findFirstPdfAttachment(message.payload)
@@ -523,7 +551,7 @@ export class CcStatementsImportService {
       decryptedText: decrypt.text,
     })
 
-    const parsed = await this.parseStatementTextWithGemini(decrypt.text, source.labelName, message.subject)
+    const parsed = await this.parseStatementTextWithGemini(decrypt.text, source.labelName, message.subject, fallbackDueDate)
     if (parsed) {
       this.logger.log(`[PDF_GEMINI_PARSE_OK] card=${source.cardKey}`)
       return parsed
@@ -597,6 +625,7 @@ export class CcStatementsImportService {
     extractedText: string,
     labelName: string,
     subject: string,
+    fallbackDueDate?: string,
   ): Promise<ParsedStatement | null> {
     const apiKey = appConfig.statementGeminiApiKey
     if (!apiKey) {
@@ -617,8 +646,10 @@ export class CcStatementsImportService {
       '- minimum_amount_due and total_amount_due must be numeric values (no symbols/commas/text).',
       '- If an amount is marked CR / Credit balance / payable is zero, set total_amount_due=0.',
       '- If minimum due is absent but total due is zero, set minimum_amount_due=0.',
+      '- A zero-balance statement may have no due date; return due_date=null in that case (do not invent one).',
       '- Decode HTML entities (e.g. &#8377;) conceptually before extraction.',
       '- Prefer "Total Amount Due"/"Amount Payable" over unrelated amounts.',
+      '- "No payment due", "Nil", "Zero balance" or "Total Amount Due: 0.00" all mean total_amount_due=0 and minimum_amount_due=0.',
       '- If uncertain, return null for that field.',
       `Label context: ${labelName}`,
       `Subject context: ${subject}`,
@@ -681,13 +712,28 @@ export class CcStatementsImportService {
       return null
     }
     this.logVerboseFromLabel(labelName, 'GEMINI_PARSED_OBJECT', obj)
-    const dueDate = obj.due_date ?? obj.dueDate ?? null
-    const minimum = obj.minimum_amount_due ?? obj.minimumAmountDue ?? null
+    let dueDate = obj.due_date ?? obj.dueDate ?? null
+    let minimum = obj.minimum_amount_due ?? obj.minimumAmountDue ?? null
     const total = obj.total_amount_due ?? obj.totalAmountDue ?? null
+    // Nothing owed → there is no real due date; use the intended month's stand-in so the month is recorded.
+    if (total != null && Number(total) === 0) {
+      if (minimum == null) minimum = 0
+      if (!dueDate && fallbackDueDate) {
+        dueDate = fallbackDueDate
+        this.logger.log(
+          `[GEMINI_ZERO_DUE_FALLBACK] label="${labelName}" subject="${this.compact(subject)}" dueDate=${fallbackDueDate}`,
+        )
+      }
+    }
     if (!dueDate || minimum == null || total == null) {
       this.logger.warn(
         `[GEMINI_PARSE_INCOMPLETE] label="${labelName}" subject="${this.compact(subject)}" keys="${Object.keys(obj).join(',')}" output="${this.compact(output)}"`,
       )
+      // Show the text around the amount keywords so the exact wording that defeated parsing is visible in logs.
+      const amountContext = [...extractedText.matchAll(/(total\s+amount\s+due|amount\s+payable|minimum\s+(amount\s+)?due|payment\s+due|outstanding)/gi)]
+        .slice(0, 4)
+        .map((m) => this.compact(extractedText.slice(Math.max(0, (m.index ?? 0) - 40), (m.index ?? 0) + 160), 220))
+      this.logger.warn(`[GEMINI_PARSE_INCOMPLETE_CONTEXT] label="${labelName}" snippets=${JSON.stringify(amountContext)}`)
       return null
     }
     return this.toParsedStatement(String(dueDate), Number(minimum), Number(total))

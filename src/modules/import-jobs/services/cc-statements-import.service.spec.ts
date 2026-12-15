@@ -1,6 +1,7 @@
 import {
   buildStatementPdfPasswordCandidates,
   deriveStatementMonthFromDueDate,
+  fallbackDueDateForStatementMonth,
   normalizeStatementAmounts,
 } from '@/modules/import-jobs/services/cc-statements-import.service'
 
@@ -29,6 +30,13 @@ describe('CcStatementsImportService statement derivation', () => {
   it('maps due month to generated statement month', () => {
     expect(deriveStatementMonthFromDueDate('2026-06-02')).toBe('2026-05')
     expect(deriveStatementMonthFromDueDate('2026-01-05')).toBe('2025-12')
+  })
+
+  it('stand-in due date for zero-due statements round-trips to the intended month', () => {
+    for (const month of ['2026-11', '2026-12', '2026-01']) {
+      expect(deriveStatementMonthFromDueDate(fallbackDueDateForStatementMonth(month))).toBe(month)
+    }
+    expect(fallbackDueDateForStatementMonth('2026-12')).toBe('2027-01-01')
   })
 
   it('normalizes reversed parsed amounts', () => {
