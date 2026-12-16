@@ -137,7 +137,10 @@ export class CcStatementsImportService {
       }
     }
 
-    const perCard = await Promise.all(selected.map((src) => this.importForSource(src, options.tenantId, dryRun)))
+    const importedPerCard = await Promise.all(
+      selected.map((src) => this.importForSource(src, options.tenantId, dryRun)),
+    )
+    const perCard = await this.attachLatestStatements(options.tenantId, importedPerCard)
 
     const aggregate = perCard.reduce(
       (acc, item) => ({
@@ -170,6 +173,37 @@ export class CcStatementsImportService {
       aggregate,
       cards: perCard,
     }
+  }
+
+  /** Adds each card's most recent stored statement (month + dues) so run reports can show amounts. */
+  private async attachLatestStatements(
+    tenantId: string,
+    results: StatementImportResult[],
+  ): Promise<StatementImportResult[]> {
+    return Promise.all(
+      results.map(async (result) => {
+        try {
+          const latest = await this.prisma.statement.findFirst({
+            where: { tenantId, cardKey: result.cardKey },
+            orderBy: { statementMonth: 'desc' },
+            select: { statementMonth: true, totalAmountDue: true, minimumAmountDue: true, dueDate: true },
+          })
+          return {
+            ...result,
+            latestStatement: latest
+              ? {
+                  statementMonth: latest.statementMonth,
+                  totalAmountDue: Number(latest.totalAmountDue),
+                  minimumAmountDue: Number(latest.minimumAmountDue),
+                  dueDate: latest.dueDate.toISOString().slice(0, 10),
+                }
+              : null,
+          }
+        } catch {
+          return result
+        }
+      }),
+    )
   }
 
   private async importForSource(

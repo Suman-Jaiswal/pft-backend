@@ -203,6 +203,13 @@ export interface StatementImportResult {
   summary: string
   statementId?: string
   statementMonth?: string
+  /** Most recent stored statement for the card (any month), attached after the run. */
+  latestStatement?: {
+    statementMonth: string
+    totalAmountDue: number
+    minimumAmountDue: number
+    dueDate: string
+  } | null
   errorCode?: ImportErrorCode
   error?: string
 }
